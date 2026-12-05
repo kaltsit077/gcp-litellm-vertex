@@ -48,8 +48,6 @@ litellm_settings:
   request_timeout: 600       # 秒，长文/长思考留足时间
   num_retries: 2
   set_verbose: false
-  # 关掉遥测，接口是公网暴露的，少一个出网点
-  telemetry: false
 
 router_settings:
   routing_strategy: simple-shuffle
