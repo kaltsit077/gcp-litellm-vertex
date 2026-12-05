@@ -119,22 +119,15 @@ else
 fi
 
 # ---------- 5. 构建镜像 ----------
-# 两种通道，auto 优先 Docker（Cloud Shell 自带），否则走 Cloud Build 专用账号。
-BUILD_MODE="${BUILD_MODE:-auto}"
-if [[ "${BUILD_MODE}" == "auto" ]]; then
-  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    BUILD_MODE="docker"
-  else
-    BUILD_MODE="cloudbuild"
-  fi
-fi
-log "5/7 构建镜像（方式：${BUILD_MODE}）"
-
-if [[ "${BUILD_MODE}" == "docker" ]]; then
+# 两条通道：docker（本地构建直推，路径最短）与 cloudbuild（服务端构建，不依赖本机出网）。
+# auto 先试 docker，失败自动回退 cloudbuild。
+build_docker() {
   gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet >/dev/null 2>&1
-  docker build -t "${IMAGE}" .
-  docker push "${IMAGE}"
-else
+  docker build -t "${IMAGE}" . || return 1
+  docker push "${IMAGE}" || return 1
+}
+
+build_cloudbuild() {
   # 新项目里默认的 <项目号>-compute@developer.gserviceaccount.com 多数是 disabled，
   # 不指定账号直接 submit 会在上传后报 INVALID_ARGUMENT: ... is disabled。
   # 因此给构建单独一个账号，只授构建必需的两个角色。
@@ -171,8 +164,29 @@ else
   sleep 10   # 等 IAM 生效
   gcloud builds submit --tag "${IMAGE}" --project="${PROJECT_ID}" \
     --service-account="${BUILDER_EMAIL}" --quiet .
+}
+
+BUILD_MODE="${BUILD_MODE:-auto}"
+if [[ "${BUILD_MODE}" == "auto" ]]; then
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    BUILD_MODE="docker"
+  else
+    BUILD_MODE="cloudbuild"
+  fi
 fi
-ok "镜像就绪：${IMAGE}"
+log "5/7 构建镜像（方式：${BUILD_MODE}）"
+
+if [[ "${BUILD_MODE}" == "docker" ]]; then
+  if ! build_docker; then
+    warn "docker 构建或推送失败（常见原因：本机到 ${REGION}-docker.pkg.dev 的出网被拒）"
+    warn "自动回退到 Cloud Build 服务端构建"
+    BUILD_MODE="cloudbuild"
+  fi
+fi
+if [[ "${BUILD_MODE}" == "cloudbuild" ]]; then
+  build_cloudbuild
+fi
+ok "镜像就绪：${IMAGE}  （构建方式：${BUILD_MODE}）"
 
 # ---------- 6. 部署 Cloud Run ----------
 log "6/7 部署 Cloud Run"
