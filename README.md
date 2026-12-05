@@ -28,7 +28,7 @@ Cherry Studio ──Bearer Token──▶ Cloud Run (LiteLLM)
 
 | 文件 | 作用 |
 |---|---|
-| `Dockerfile` | 基于官方 `ghcr.io/berriai/litellm:main-stable`，只改启动参数，不含凭据 |
+| `Dockerfile` | 基于官方 `ghcr.io/berriai/litellm:main-stable`，自带启动器（不使用官方镜像那个已失效的 ENTRYPOINT），不含凭据 |
 | `config.yaml` | 模型清单 + 鉴权 + 重试/降级策略；项目号区域走环境变量 |
 | `deploy.sh` | 全流程脚本：API → 服务账号 → Secret → 镜像 → Cloud Run → 开公网 |
 | `smoke-test.sh` | 部署后四步自检（探针 / 鉴权 / 模型列表 / 真推理） |
@@ -131,6 +131,8 @@ done
 
 ### 2.4 构建镜像
 
+本仓库的 `Dockerfile` 只做两件事：在官方镜像上生成一个最小启动器 `/usr/local/bin/litellm-launch`，并用它覆写 `ENTRYPOINT`。原因见下方「官方镜像的入口缺陷」。
+
 ```bash
 gcloud artifacts repositories create litellm \
   --repository-format=docker --location=$REGION
@@ -156,6 +158,31 @@ gcloud builds submit --tag $IMAGE \
 ```
 
 走法 A 不依赖任何构建服务账号。走法 B 的 `--service-account` 不能省：省略时 Cloud Build 会使用项目默认的 `<项目号>-compute@developer.gserviceaccount.com`，而该账号在新建项目里默认 disabled。
+
+#### 官方镜像的入口缺陷（为什么本仓库自带启动器）
+
+`ghcr.io/berriai/litellm:main-stable` 的 image config 里写着：
+
+```
+Entrypoint: ["/app/docker-entrypoint.sh"]
+Cmd: None
+WorkingDir: /app
+```
+
+但 `/app/docker-entrypoint.sh` 并不在这份镜像里。逐层扫描镜像的所有层都查不到该文件（也确认没有 whiteout 删除标记），所以容器一启动就被运行时拒绝：
+
+```
+terminated: Application failed to start:
+failed to load /app/docker-entrypoint.sh: no such file or directory
+```
+
+Cloud Run 在这之后只会给一句通用的 `failed to start and listen on the port ... PORT=4000`，与端口无关。本仓库的 `Dockerfile` 因此不复用官方入口，改为生成 `/usr/local/bin/litellm-launch`：
+
+- 依次探测 `/app/.venv/bin/litellm`、`/usr/local/bin/litellm`、`/usr/bin/litellm`，找到就 `exec`
+- 都找不到则回退为 `/app/.venv/bin/python -m litellm.proxy.proxy_cli`
+- 全都没有时打印 `/app` 与 `/app/.venv/bin` 的实际内容再退出，不让你在部署超时里盲猜
+
+同时构建阶段就有断言：镜像里既没有 venv python 也没有 litellm 可执行文件时，构建直接失败，不用等到 4 分钟的部署超时。
 
 ### 2.5 部署
 
@@ -247,6 +274,7 @@ Claude Code / Cursor / 其他客户端同理：`OPENAI_BASE_URL=<URL>/v1`，`OPE
 | 部署报 `allow-unauthenticated` 被组织策略拒 | 组织策略限制 | 找管理员放开 `constraints/iam.allowedPolicyMemberDomains`，或改用 `ALLOW_PUBLIC=false` + 内网调用 |
 | 构建报 `INVALID_ARGUMENT: Provided service account (...-compute@developer.gserviceaccount.com) is disabled` | 项目默认 Compute 服务账号处于禁用态，Cloud Build 默认拿它构建 | 用 `BUILD_MODE=docker`，或给 `gcloud builds submit` 加 `--service-account=<专用构建账号>`。临时放行默认账号：`gcloud iam service-accounts enable <项目号>-compute@developer.gserviceaccount.com` |
 | `docker push` 报 `Head "https://<区域>-docker.pkg.dev/v2/...": dial tcp ...:443: connect: connection refused` | 本机（或 Cloud Shell 会话）到 Artifact Registry 区域端点的出网被拒，TCP 层就失败，不是权限问题 | 改走服务端构建绕开出网限制：`BUILD_MODE=cloudbuild bash deploy.sh`。`auto` 模式会自动回退，无需干预 |
+| 部署报 `The user-provided container failed to start and listen on the port ... PORT=4000`，容器日志含 `failed to load /app/docker-entrypoint.sh: no such file or directory` | 官方镜像 `main-stable`（2026-12-04 构建）的 image config 里 ENTRYPOINT 指向 `/app/docker-entrypoint.sh`，但该文件不在镜像的任何层里——上游打包不一致 | 本仓库的 `Dockerfile` 已自带 `/usr/local/bin/litellm-launch` 并覆写 ENTRYPOINT，重新构建即可；若想临时验证，可用 `gcloud run deploy ... --command=/app/.venv/bin/litellm` 直接指到 venv 里的可执行文件 |
 
 看日志：
 
