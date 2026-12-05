@@ -192,13 +192,15 @@ ok "镜像就绪：${IMAGE}  （构建方式：${BUILD_MODE}）"
 
 # ---------- 6. 部署 Cloud Run ----------
 log "6/7 部署 Cloud Run"
-gcloud run deploy "${SERVICE}" \
+# 失败时不直接退出，先把容器日志拉出来，否则只能看到 Cloud Run 的通用提示
+set +e
+DEPLOY_OUT="$(gcloud run deploy "${SERVICE}" \
   --image="${IMAGE}" \
   --region="${REGION}" \
   --project="${PROJECT_ID}" \
   --service-account="${SA_EMAIL}" \
   --port=4000 \
-  --cpu=1 --memory=1Gi \
+  --cpu=1 --memory=2Gi \
   --concurrency=40 \
   --min-instances=0 --max-instances=3 \
   --timeout=3600 \
@@ -207,7 +209,30 @@ gcloud run deploy "${SERVICE}" \
   --set-env-vars="VERTEXAI_PROJECT=${PROJECT_ID},VERTEXAI_LOCATION=${VERTEX_LOCATION},LITELLM_LOG=INFO,GOOGLE_CLOUD_PROJECT=${PROJECT_ID}" \
   --set-secrets="LITELLM_MASTER_KEY=${KEY_SECRET}:latest,/app/config.yaml=${CONFIG_SECRET}:latest" \
   --allow-unauthenticated \
-  --quiet
+  --quiet 2>&1)"
+DEPLOY_RC=$?
+set -e
+
+if [[ ${DEPLOY_RC} -ne 0 ]]; then
+  printf '%s\n' "${DEPLOY_OUT}" | tail -15 | sed 's/^/  /'
+  warn "部署失败，下面是容器最近 40 条日志（真因通常在里面）："
+  gcloud logging read \
+    "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${SERVICE}\"" \
+    --project="${PROJECT_ID}" --limit=40 --order=desc --format='value(textPayload)' 2>/dev/null \
+    | sed 's/^/  | /'
+  gcloud run services logs read "${SERVICE}" --region="${REGION}" \
+    --project="${PROJECT_ID}" --limit=20 2>/dev/null | sed 's/^/  | /'
+  cat <<'HINT'
+
+  常见真因与对策：
+    FileNotFoundError: /app/config.yaml   -> Secret 没挂上，检查 --set-secrets 与 secret 版本
+    ImportError / Traceback               -> 镜像里的依赖问题，看日志首行
+    MemoryError / 137                     -> 内存不够，--memory 提到 4Gi
+    Permission denied (aiplatform)        -> 运行时账号缺 roles/aiplatform.user
+HINT
+  exit 1
+fi
+printf '%s\n' "${DEPLOY_OUT}" | tail -3 | sed 's/^/  /'
 ok "部署完成"
 
 # ---------- 7. 公网访问 + 自检 ----------
