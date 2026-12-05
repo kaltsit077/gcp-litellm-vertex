@@ -133,6 +133,8 @@ build_cloudbuild() {
   # 因此给构建单独一个账号，只授构建必需的两个角色。
   BUILDER_NAME="${BUILDER_NAME:-litellm-builder}"
   BUILDER_EMAIL="${BUILDER_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+  # builds submit 只认完整资源名，裸邮箱会报 Failed to parse resource name
+  BUILDER_RESOURCE="projects/${PROJECT_ID}/serviceAccounts/${BUILDER_EMAIL}"
   if gcloud iam service-accounts describe "${BUILDER_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
     ok "构建账号已存在：${BUILDER_EMAIL}"
   else
@@ -163,7 +165,7 @@ build_cloudbuild() {
   fi
   sleep 10   # 等 IAM 生效
   gcloud builds submit --tag "${IMAGE}" --project="${PROJECT_ID}" \
-    --service-account="${BUILDER_EMAIL}" --quiet .
+    --service-account="${BUILDER_RESOURCE}" --quiet .
 }
 
 BUILD_MODE="${BUILD_MODE:-auto}"

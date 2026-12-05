@@ -150,7 +150,9 @@ for r in roles/cloudbuild.builds.builder roles/artifactregistry.writer; do
     --member="serviceAccount:${BUILDER}" --role=$r
 done
 sleep 10
-gcloud builds submit --tag $IMAGE --service-account=$BUILDER .
+# 注意：--service-account 要完整资源名，裸邮箱会报 Failed to parse resource name
+gcloud builds submit --tag $IMAGE \
+  --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILDER}" .
 ```
 
 走法 A 不依赖任何构建服务账号。走法 B 的 `--service-account` 不能省：省略时 Cloud Build 会使用项目默认的 `<项目号>-compute@developer.gserviceaccount.com`，而该账号在新建项目里默认 disabled。
