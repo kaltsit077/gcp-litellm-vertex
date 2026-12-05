@@ -12,7 +12,7 @@
 # ============================================================
 FROM ghcr.io/berriai/litellm:main-stable
 
-USER root
+USER 0
 
 # 1) 生成启动器并断言至少存在一个可用入口（断言失败 → 构建阶段就报错，不必等到部署超时）
 RUN mkdir -p /usr/local/bin && \
