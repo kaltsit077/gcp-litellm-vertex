@@ -41,7 +41,7 @@ Cherry Studio ──Bearer Token──▶ Cloud Run (LiteLLM)
 
 ```bash
 # Cloud Shell 里
-git clone <你的仓库> # 或直接上传本目录
+git clone https://github.com/kaltsit077/gcp-litellm-vertex.git
 cd gcp-litellm-vertex
 
 export PROJECT_ID="你的项目ID"
