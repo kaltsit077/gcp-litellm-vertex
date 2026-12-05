@@ -11,6 +11,7 @@
 # 可选覆盖（前面加环境变量即可）：
 #   PROJECT_ID=xxx REGION=us-central1 bash deploy.sh
 #   ALLOW_PUBLIC=false bash deploy.sh        # 只给内部调用
+#   BUILD_MODE=docker|cloudbuild bash deploy.sh   # 默认 auto：有可用的 docker 就用 docker
 # ============================================================
 set -euo pipefail
 
@@ -117,9 +118,60 @@ else
   ok "仓库已创建：${AR_REPO}"
 fi
 
-# ---------- 5. 构建镜像（Cloud Build，本机不需要 Docker） ----------
-log "5/7 Cloud Build 构建镜像（约 2-4 分钟）"
-gcloud builds submit --tag "${IMAGE}" --project="${PROJECT_ID}" --quiet .
+# ---------- 5. 构建镜像 ----------
+# 两种通道，auto 优先 Docker（Cloud Shell 自带），否则走 Cloud Build 专用账号。
+BUILD_MODE="${BUILD_MODE:-auto}"
+if [[ "${BUILD_MODE}" == "auto" ]]; then
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    BUILD_MODE="docker"
+  else
+    BUILD_MODE="cloudbuild"
+  fi
+fi
+log "5/7 构建镜像（方式：${BUILD_MODE}）"
+
+if [[ "${BUILD_MODE}" == "docker" ]]; then
+  gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet >/dev/null 2>&1
+  docker build -t "${IMAGE}" .
+  docker push "${IMAGE}"
+else
+  # 新项目里默认的 <项目号>-compute@developer.gserviceaccount.com 多数是 disabled，
+  # 不指定账号直接 submit 会在上传后报 INVALID_ARGUMENT: ... is disabled。
+  # 因此给构建单独一个账号，只授构建必需的两个角色。
+  BUILDER_NAME="${BUILDER_NAME:-litellm-builder}"
+  BUILDER_EMAIL="${BUILDER_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+  if gcloud iam service-accounts describe "${BUILDER_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    ok "构建账号已存在：${BUILDER_EMAIL}"
+  else
+    gcloud iam service-accounts create "${BUILDER_NAME}" \
+      --display-name="LiteLLM image builder" --project="${PROJECT_ID}" --quiet
+    for i in $(seq 1 20); do
+      gcloud iam service-accounts describe "${BUILDER_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1 && break
+      sleep 3
+    done
+    ok "已创建构建账号：${BUILDER_EMAIL}"
+  fi
+  for r in roles/cloudbuild.builds.builder roles/artifactregistry.writer; do
+    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      --member="serviceAccount:${BUILDER_EMAIL}" --role="${r}" \
+      --condition=None --quiet >/dev/null
+  done
+  # 源包暂存桶的读写（桶由首次构建自动创建，此处失败不阻断）
+  gcloud storage buckets add-iam-policy-binding "gs://${PROJECT_ID}_cloudbuild" \
+    --member="serviceAccount:${BUILDER_EMAIL}" \
+    --role="roles/storage.objectAdmin" --quiet >/dev/null 2>&1 \
+    || warn "源暂存桶尚未存在，首次构建时由 Cloud Build 创建"
+  # 调用方需要对构建账号有 actAs 权限
+  ME="$(gcloud config get-value account 2>/dev/null || true)"
+  if [[ -n "${ME}" ]]; then
+    gcloud iam service-accounts add-iam-policy-binding "${BUILDER_EMAIL}" \
+      --member="user:${ME}" --role="roles/iam.serviceAccountUser" \
+      --project="${PROJECT_ID}" --quiet >/dev/null 2>&1 || true
+  fi
+  sleep 10   # 等 IAM 生效
+  gcloud builds submit --tag "${IMAGE}" --project="${PROJECT_ID}" \
+    --service-account="${BUILDER_EMAIL}" --quiet .
+fi
 ok "镜像就绪：${IMAGE}"
 
 # ---------- 6. 部署 Cloud Run ----------

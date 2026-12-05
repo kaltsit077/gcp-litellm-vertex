@@ -57,7 +57,15 @@ bash deploy.sh
 PROJECT_ID=xxx REGION=us-central1 bash deploy.sh      # 换区域
 ALLOW_PUBLIC=false bash deploy.sh                     # 只给内部调用，不暴露公网
 VERTEX_LOCATION=us-central1 bash deploy.sh            # 换 Vertex 端点区域
+BUILD_MODE=cloudbuild bash deploy.sh                  # 强制走 Cloud Build（默认有 docker 就用 docker）
 ```
+
+### 构建通道说明
+
+第 5 步有两种走法，默认 `BUILD_MODE=auto`：
+
+- **docker**：Cloud Shell 自带 Docker，本地 `docker build` + `docker push` 直推 Artifact Registry。不碰 Cloud Build，也就不受默认服务账号状态影响，路径最短。
+- **cloudbuild**：`gcloud builds submit`。必须指定 `--service-account`，否则它会拿项目默认的 `<项目号>-compute@developer.gserviceaccount.com`——新项目里这个账号默认是 **disabled**，构建会在上传源码后失败，报 `INVALID_ARGUMENT: ... is disabled`。脚本会自动建 `litellm-builder` 专用账号并只授 `roles/cloudbuild.builds.builder` 与 `roles/artifactregistry.writer`。
 
 部署完整约 5–8 分钟（Cloud Build 占大头）。
 
@@ -126,10 +134,24 @@ gcloud artifacts repositories create litellm \
   --repository-format=docker --location=$REGION
 
 export IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/litellm/litellm:latest"
-gcloud builds submit --tag $IMAGE .
+
+# 走法 A：Cloud Shell 有 Docker，最短路径
+gcloud auth configure-docker ${REGION}-docker.pkg.dev
+docker build -t $IMAGE . && docker push $IMAGE
+
+# 走法 B：Cloud Build，必须自带构建账号，不能留空
+gcloud iam service-accounts create litellm-builder \
+  --display-name="LiteLLM image builder"
+export BUILDER="litellm-builder@${PROJECT_ID}.iam.gserviceaccount.com"
+for r in roles/cloudbuild.builds.builder roles/artifactregistry.writer; do
+  gcloud projects add-iam-policy-binding $PROJECT_ID \
+    --member="serviceAccount:${BUILDER}" --role=$r
+done
+sleep 10
+gcloud builds submit --tag $IMAGE --service-account=$BUILDER .
 ```
 
-Cloud Build 直接读本目录的 `Dockerfile`，不需要本地 Docker。
+走法 A 不依赖任何构建服务账号。走法 B 的 `--service-account` 不能省：省略时 Cloud Build 会使用项目默认的 `<项目号>-compute@developer.gserviceaccount.com`，而该账号在新建项目里默认 disabled。
 
 ### 2.5 部署
 
@@ -219,6 +241,7 @@ Claude Code / Cursor / 其他客户端同理：`OPENAI_BASE_URL=<URL>/v1`，`OPE
 | 请求 10–20 秒才返回首个字 | 冷启动 | 设 `--min-instances=1`（≈每月几美元），或客户端接受冷启动 |
 | `429 Resource exhausted` | Vertex 配额 | 换模型或申请提额；`config.yaml` 里的 fallbacks 已做自动降级 |
 | 部署报 `allow-unauthenticated` 被组织策略拒 | 组织策略限制 | 找管理员放开 `constraints/iam.allowedPolicyMemberDomains`，或改用 `ALLOW_PUBLIC=false` + 内网调用 |
+| 构建报 `INVALID_ARGUMENT: Provided service account (...-compute@developer.gserviceaccount.com) is disabled` | 项目默认 Compute 服务账号处于禁用态，Cloud Build 默认拿它构建 | 用 `BUILD_MODE=docker`，或给 `gcloud builds submit` 加 `--service-account=<专用构建账号>`。临时放行默认账号：`gcloud iam service-accounts enable <项目号>-compute@developer.gserviceaccount.com` |
 
 看日志：
 
