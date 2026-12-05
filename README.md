@@ -28,7 +28,7 @@ Cherry Studio ──Bearer Token──▶ Cloud Run (LiteLLM)
 
 | 文件 | 作用 |
 |---|---|
-| `Dockerfile` | 基于官方 `ghcr.io/berriai/litellm:main-stable`，自带启动器（不使用官方镜像那个已失效的 ENTRYPOINT），不含凭据 |
+| `Dockerfile` | 基于官方 `ghcr.io/berriai/litellm:main-stable`，入口换成 venv Python 直接启动（绕开官方镜像那个加载失败的脚本入口），不含凭据 |
 | `config.yaml` | 模型清单 + 鉴权 + 重试/降级策略；项目号区域走环境变量 |
 | `deploy.sh` | 全流程脚本：API → 服务账号 → Secret → 镜像 → Cloud Run → 开公网 |
 | `smoke-test.sh` | 部署后四步自检（探针 / 鉴权 / 模型列表 / 真推理） |
@@ -131,7 +131,7 @@ done
 
 ### 2.4 构建镜像
 
-本仓库的 `Dockerfile` 只做两件事：在官方镜像上生成一个最小启动器 `/usr/local/bin/litellm-launch`，并用它覆写 `ENTRYPOINT`。原因见下方「官方镜像的入口缺陷」。
+本仓库的 `Dockerfile` 不改构建流程，只把容器入口换成「用 venv 里的 Python 直接启动 + 入口探测」。原因见下方「官方镜像的入口问题」。
 
 ```bash
 gcloud artifacts repositories create litellm \
@@ -159,9 +159,9 @@ gcloud builds submit --tag $IMAGE \
 
 走法 A 不依赖任何构建服务账号。走法 B 的 `--service-account` 不能省：省略时 Cloud Build 会使用项目默认的 `<项目号>-compute@developer.gserviceaccount.com`，而该账号在新建项目里默认 disabled。
 
-#### 官方镜像的入口缺陷（为什么本仓库自带启动器）
+#### 官方镜像的入口问题（为什么换掉 ENTRYPOINT）
 
-`ghcr.io/berriai/litellm:main-stable` 的 image config 里写着：
+`ghcr.io/berriai/litellm:main-stable`（`LITELLM_RELEASE_TAG=v1.112.2`，2026-12-04 构建）的 image config：
 
 ```
 Entrypoint: ["/app/docker-entrypoint.sh"]
@@ -169,20 +169,22 @@ Cmd: None
 WorkingDir: /app
 ```
 
-但 `/app/docker-entrypoint.sh` 并不在这份镜像里。逐层扫描镜像的所有层都查不到该文件（也确认没有 whiteout 删除标记），所以容器一启动就被运行时拒绝：
+这个文件**是存在的**：它在镜像的第 17 层里，`0755`，5447 字节，首行 `#!/bin/sh`，LF 换行。`/bin/sh` 的解析链也完整：第 9 层 `bin -> usr/bin`，第 10 层 `usr/bin/sh -> /bin/busybox`，第 4 层 `usr/bin/busybox` 是 694KB 的真实可执行文件。
+
+但容器启动时仍被运行时拒绝：
 
 ```
 terminated: Application failed to start:
 failed to load /app/docker-entrypoint.sh: no such file or directory
 ```
 
-Cloud Run 在这之后只会给一句通用的 `failed to start and listen on the port ... PORT=4000`，与端口无关。本仓库的 `Dockerfile` 因此不复用官方入口，改为生成 `/usr/local/bin/litellm-launch`：
+也就是说，失败发生在运行时「加载入口脚本 / 解析 shebang 解释器」这一步，而不是文件真的缺失——这两类原因给出的报错文本完全相同，只有逐层比对镜像内容才能区分。Cloud Run 随后只会给一句通用的 `failed to start and listen on the port ... PORT=4000`，与端口无关。
 
-- 依次探测 `/app/.venv/bin/litellm`、`/usr/local/bin/litellm`、`/usr/bin/litellm`，找到就 `exec`
-- 都找不到则回退为 `/app/.venv/bin/python -m litellm.proxy.proxy_cli`
-- 全都没有时打印 `/app` 与 `/app/.venv/bin` 的实际内容再退出，不让你在部署超时里盲猜
+本仓库的做法是不再让运行时去执行脚本，而是直接 exec 二进制：
 
-同时构建阶段就有断言：镜像里既没有 venv python 也没有 litellm 可执行文件时，构建直接失败，不用等到 4 分钟的部署超时。
+- `ENTRYPOINT` = `/app/.venv/bin/python -c '<探测代码>'`，`CMD` 仍是 litellm 的参数。Python 是 ELF，不经 shebang、不经 shell
+- 探测代码优先 `exec` `/app/.venv/bin/litellm`（venv 里的命令行入口），其次回退 `/app/.venv/bin/python -m litellm.proxy.proxy_cli`
+- 都不可用时把 `/app` 与 `/app/.venv/bin` 的实际内容打到 stderr 再退出，下一次失败的日志里直接带现场，不用再猜
 
 ### 2.5 部署
 
@@ -274,7 +276,7 @@ Claude Code / Cursor / 其他客户端同理：`OPENAI_BASE_URL=<URL>/v1`，`OPE
 | 部署报 `allow-unauthenticated` 被组织策略拒 | 组织策略限制 | 找管理员放开 `constraints/iam.allowedPolicyMemberDomains`，或改用 `ALLOW_PUBLIC=false` + 内网调用 |
 | 构建报 `INVALID_ARGUMENT: Provided service account (...-compute@developer.gserviceaccount.com) is disabled` | 项目默认 Compute 服务账号处于禁用态，Cloud Build 默认拿它构建 | 用 `BUILD_MODE=docker`，或给 `gcloud builds submit` 加 `--service-account=<专用构建账号>`。临时放行默认账号：`gcloud iam service-accounts enable <项目号>-compute@developer.gserviceaccount.com` |
 | `docker push` 报 `Head "https://<区域>-docker.pkg.dev/v2/...": dial tcp ...:443: connect: connection refused` | 本机（或 Cloud Shell 会话）到 Artifact Registry 区域端点的出网被拒，TCP 层就失败，不是权限问题 | 改走服务端构建绕开出网限制：`BUILD_MODE=cloudbuild bash deploy.sh`。`auto` 模式会自动回退，无需干预 |
-| 部署报 `The user-provided container failed to start and listen on the port ... PORT=4000`，容器日志含 `failed to load /app/docker-entrypoint.sh: no such file or directory` | 官方镜像 `main-stable`（2026-12-04 构建）的 image config 里 ENTRYPOINT 指向 `/app/docker-entrypoint.sh`，但该文件不在镜像的任何层里——上游打包不一致 | 本仓库的 `Dockerfile` 已自带 `/usr/local/bin/litellm-launch` 并覆写 ENTRYPOINT，重新构建即可；若想临时验证，可用 `gcloud run deploy ... --command=/app/.venv/bin/litellm` 直接指到 venv 里的可执行文件 |
+| 部署报 `The user-provided container failed to start and listen on the port ... PORT=4000`，容器日志含 `failed to load /app/docker-entrypoint.sh: no such file or directory` | 官方镜像 `main-stable`（2026-12-04 构建）把 ENTRYPOINT 指向 `/app/docker-entrypoint.sh`，文件本身在镜像里（0755、`#!/bin/sh`、LF），但运行时加载该脚本失败——两类原因（文件缺失 / 解释器解析失败）报错文本一样 | 本仓库 `Dockerfile` 已把入口换成 `/app/.venv/bin/python -c '<探测>'`，不经 shebang，重新构建即可；应急验证可用 `gcloud run deploy ... --command=/app/.venv/bin/litellm` |
 
 看日志：
 
