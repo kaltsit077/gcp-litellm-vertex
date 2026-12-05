@@ -1,0 +1,59 @@
+# ============================================================
+# LiteLLM Proxy 配置 —— Vertex AI / 全程 ADC 免私钥
+# 项目号与区域全部从环境变量读取，配置文件本身不含任何凭据
+# ============================================================
+
+model_list:
+  # ---------- Gemini 文本 / 多模态 ----------
+  - model_name: gemini-2.5-pro
+    litellm_params:
+      model: vertex_ai/gemini-2.5-pro
+
+  - model_name: gemini-2.5-flash
+    litellm_params:
+      model: vertex_ai/gemini-2.5-flash
+
+  - model_name: gemini-2.5-flash-lite
+    litellm_params:
+      model: vertex_ai/gemini-2.5-flash-lite
+
+  - model_name: gemini-2.0-flash
+    litellm_params:
+      model: vertex_ai/gemini-2.0-flash
+
+  # ---------- 向量模型（做知识库时用） ----------
+  - model_name: text-embedding-005
+    litellm_params:
+      model: vertex_ai/text-embedding-005
+
+  # ---------- Vertex 上的 Claude（需要 Model Garden 先开通） ----------
+  # - model_name: claude-sonnet-4-5
+  #   litellm_params:
+  #     model: vertex_ai/claude-sonnet-4-5@20250929
+
+  # ---------- 图片生成（Imagen，需要开通） ----------
+  # - model_name: imagen-4
+  #   litellm_params:
+  #     model: vertex_ai/imagen-4.0-generate-001
+
+general_settings:
+  # 唯一的入口密钥；来自 Secret Manager，绝不写进镜像
+  master_key: os.environ/LITELLM_MASTER_KEY
+  # 不启用数据库时，以下几项必须保持关闭
+  # database_url: os.environ/DATABASE_URL   # 想用虚拟 key/额度统计时再打开
+  store_model_in_db: false
+
+litellm_settings:
+  drop_params: true          # 客户端多传的参数自动丢弃，避免 400
+  request_timeout: 600       # 秒，长文/长思考留足时间
+  num_retries: 2
+  set_verbose: false
+  # 关掉遥测，接口是公网暴露的，少一个出网点
+  telemetry: false
+
+router_settings:
+  routing_strategy: simple-shuffle
+  # 主力模型被限流时自动退到轻量模型，Cherry 那边不会直接报错
+  fallbacks:
+    - gemini-2.5-pro: ["gemini-2.5-flash"]
+    - gemini-2.5-flash: ["gemini-2.5-flash-lite"]
